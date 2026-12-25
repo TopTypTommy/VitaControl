@@ -17,7 +17,11 @@
 #define TOUCHSCREEN_WIDTH  1920
 #define TOUCHSCREEN_HEIGHT 1080
 
-#define FLAG_EXIT (1 << 0)
+#define FLAG_EXIT   (1 << 0)
+#define FLAG_RESUME (1 << 1)
+
+// Time the bluetooth stack gets to come back up after standby
+#define RESUME_DELAY_US (2 * 1000 * 1000)
 
 #define AXIS_MOVED(axis) \
     (abs((int8_t)(axis - 128)) > 20)
@@ -53,6 +57,7 @@
 SceUID Mempool::uid = -1;
 static SceUID eventFlagUid = -1;
 static SceUID threadUid = -1;
+static SceUID sysEventUid = -1;
 
 static Controller *controllers[MAX_CONTROLLERS] = {};
 
@@ -281,8 +286,14 @@ static int bluetoothCallback(int notifyId, int notifyCount, int notifyArg, void 
     {
         case 0x05: // Connection accepted
             // Try to create a controller instance for the device
-            if (!controllers[cont])
-                controllers[cont] = Controller::makeController(event.mac0, event.mac1, cont);
+            // A leftover instance means the disconnect event was missed, so initialize again
+            if (controllers[cont])
+            {
+                Controller *old = controllers[cont];
+                controllers[cont] = nullptr;
+                Mempool::free(old);
+            }
+            controllers[cont] = Controller::makeController(event.mac0, event.mac1, cont);
             break;
 
         case 0x06: // Connection terminated
@@ -321,6 +332,28 @@ static int bluetoothCallback(int notifyId, int notifyCount, int notifyArg, void 
     return 0;
 }
 
+static void dropControllers()
+{
+    for (int i = 0; i < MAX_CONTROLLERS; i++)
+    {
+        Controller *old = controllers[i];
+        if (!old) continue;
+
+        // Clear the slot first so the hooks stop using the instance
+        controllers[i] = nullptr;
+        ksceBtStartDisconnect(old->getMac0(), old->getMac1());
+        Mempool::free(old);
+    }
+}
+
+static int sysEventHandler(int resume, int eventId, void *param, void *args)
+{
+    // Only signal the thread; the actual work must not block the power event
+    if (resume && eventFlagUid > 0)
+        ksceKernelSetEventFlag(eventFlagUid, FLAG_RESUME);
+    return 0;
+}
+
 static int callbackThread(SceSize args, void *argp)
 {
     // Set up a callback to handle bluetooth events
@@ -331,9 +364,22 @@ static int callbackThread(SceSize args, void *argp)
     {
         // Idle and handle callbacks until the exit flag is set
         uint32_t outBits;
-        int ret = ksceKernelWaitEventFlagCB(eventFlagUid, FLAG_EXIT, SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR_PAT, &outBits, nullptr);
-        if (ret >= 0 && (outBits & FLAG_EXIT))
+        int ret = ksceKernelWaitEventFlagCB(eventFlagUid, FLAG_EXIT | FLAG_RESUME, SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR_PAT, &outBits, nullptr);
+        if (ret < 0) continue;
+        if (outBits & FLAG_EXIT)
             break;
+
+        if (outBits & FLAG_RESUME)
+        {
+            // Start over after standby: drop old connections and register again
+            ksceBtUnregisterCallback(callbackUid);
+            dropControllers();
+            ksceKernelDelayThread(RESUME_DELAY_US);
+
+            // One resume can raise several events; handle them only once
+            ksceKernelClearEventFlag(eventFlagUid, ~FLAG_RESUME);
+            ksceBtRegisterCallback(callbackUid, 0, 0xFFFFFFFF, 0xFFFFFFFF);
+        }
     }
 
     // Clean up the callback
@@ -396,11 +442,20 @@ int moduleStart(SceSize args, void *argp)
     threadUid = ksceKernelCreateThread("vitacontrol_thread", callbackThread, 0x3C, 0x1000, 0, 0x10000, 0);
     ksceKernelStartThread(threadUid, 0, nullptr);
 
+    // Get notified when the system wakes up from standby
+    sysEventUid = ksceKernelRegisterSysEventHandler("vitacontrol_sysevent", sysEventHandler, nullptr);
+
     return SCE_KERNEL_START_SUCCESS;
 }
 
 int moduleStop(SceSize args, void *argp)
 {
+    if (sysEventUid > 0)
+    {
+        ksceKernelUnregisterSysEventHandler(sysEventUid);
+        sysEventUid = -1;
+    }
+
     // Set the exit flag to stop the callback thread
     if (eventFlagUid > 0)
         ksceKernelSetEventFlag(eventFlagUid, FLAG_EXIT);
