@@ -62,6 +62,7 @@ static SceUID threadUid = -1;
 static SceUID sysEventUid = -1;
 
 static Controller *controllers[MAX_CONTROLLERS] = {};
+static bool gotReport[MAX_CONTROLLERS] = {};
 
 static inline int clamp(int value, int min, int max)
 {
@@ -313,6 +314,15 @@ static int bluetoothCallback(int notifyId, int notifyCount, int notifyArg, void 
                 Mempool::free(old);
             }
             controllers[cont] = Controller::makeController(event.mac0, event.mac1, cont);
+            gotReport[cont] = false;
+
+            // Diagnostics: F1 = vendor and product ID, F2 = was a controller instance created
+            {
+                uint16_t id[2] = {};
+                ksceBtGetVidPid(event.mac0, event.mac1, id);
+                logEvent(0xF1, id[0], id[1]);
+                logEvent(0xF2, controllers[cont] ? 1 : 0, cont);
+            }
             break;
 
         case 0x06: // Connection terminated
@@ -327,6 +337,13 @@ static int bluetoothCallback(int notifyId, int notifyCount, int notifyArg, void 
         case 0x0A: // Reply to read request
             if (controllers[cont])
             {
+                // Diagnostics: F3 = first input report arrived, with its first byte
+                if (!gotReport[cont])
+                {
+                    gotReport[cont] = true;
+                    logEvent(0xF3, buffer[0], cont);
+                }
+
                 // Process the received input report and request another
                 controllers[cont]->processReport(buffer, sizeof(buffer));
                 controllers[cont]->requestReport(HID_REQUEST_READ, buffer, sizeof(buffer));
