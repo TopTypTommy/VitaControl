@@ -64,6 +64,13 @@ static SceUID sysEventUid = -1;
 static Controller *controllers[MAX_CONTROLLERS] = {};
 static bool gotReport[MAX_CONTROLLERS] = {};
 
+// A connection request that is not accepted within this time gets retried by the Vita itself
+#define RETRY_AFTER_US (3 * 1000 * 1000)
+static uint32_t pendingMac0, pendingMac1;
+static SceInt64 pendingSince = 0; // 0 means nothing is pending
+static SceInt64 acceptedAt = 0;
+static bool retried = false;      // Only one retry until a connection works again
+
 static inline int clamp(int value, int min, int max)
 {
     if (value <= min) return min;
@@ -301,6 +308,21 @@ static int bluetoothCallback(int notifyId, int notifyCount, int notifyArg, void 
             return 0;
     }
 
+    // Keep track of connection attempts that stall or break off right away
+    SceInt64 now = ksceKernelGetSystemTimeWide();
+    if (event.id == 0x08 || (event.id == 0x06 && acceptedAt && now - acceptedAt < 1000000))
+    {
+        pendingMac0 = event.mac0;
+        pendingMac1 = event.mac1;
+        pendingSince = now;
+    }
+    else if (event.id == 0x05 || event.id == 0x06)
+    {
+        pendingSince = 0;
+    }
+    if (event.id == 0x05) acceptedAt = now;
+    if (event.id == 0x06) acceptedAt = 0;
+
     // Handle the bluetooth event
     switch (event.id)
     {
@@ -341,6 +363,7 @@ static int bluetoothCallback(int notifyId, int notifyCount, int notifyArg, void 
                 if (!gotReport[cont])
                 {
                     gotReport[cont] = true;
+                    retried = false;
                     logEvent(0xF3, buffer[0], cont);
                 }
 
@@ -390,6 +413,21 @@ static int sysEventHandler(int resume, int eventId, void *param, void *args)
     return 0;
 }
 
+static void retryStalledConnection()
+{
+    if (!pendingSince || retried) return;
+    if (ksceKernelGetSystemTimeWide() - pendingSince < RETRY_AFTER_US) return;
+
+    pendingSince = 0;
+    retried = true;
+
+    // Abort the stalled attempt, then let the Vita connect to the controller
+    ksceBtStartDisconnect(pendingMac0, pendingMac1);
+    ksceKernelDelayThread(500 * 1000);
+    int result = ksceBtStartConnect(pendingMac0, pendingMac1);
+    logEvent(0xF4, (uint32_t)result, 0); // Diagnostics: F4 = retry, with its result
+}
+
 static int callbackThread(SceSize args, void *argp)
 {
     // Set up a callback to handle bluetooth events
@@ -400,7 +438,9 @@ static int callbackThread(SceSize args, void *argp)
     {
         // Idle and handle callbacks until the exit flag is set
         uint32_t outBits;
-        int ret = ksceKernelWaitEventFlagCB(eventFlagUid, FLAG_EXIT | FLAG_RESUME, SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR_PAT, &outBits, nullptr);
+        SceUInt timeout = 500 * 1000; // Wake up regularly to check for stalled connections
+        int ret = ksceKernelWaitEventFlagCB(eventFlagUid, FLAG_EXIT | FLAG_RESUME, SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR_PAT, &outBits, &timeout);
+        retryStalledConnection();
         if (ret < 0) continue;
         if (outBits & FLAG_EXIT)
             break;
