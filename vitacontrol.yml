@@ -1,8 +1,20 @@
-vitacontrol:
-  attributes: 0
-  version:
-    major: 1
-    minor: 0
-  main:
-    start: moduleStart
-    stop: moduleStop
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: vitasdk/vitasdk:2026.08
+    steps:
+    - uses: actions/checkout@v4
+    - name: Compile
+      run: |
+        cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake
+        cmake --build build
+    - uses: actions/upload-artifact@v4
+      with:
+        name: vitacontrol
+        path: build/vitacontrol.skprx
