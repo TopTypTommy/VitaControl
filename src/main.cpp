@@ -450,11 +450,6 @@ int moduleStart(SceSize args, void *argp)
 
 int moduleStop(SceSize args, void *argp)
 {
-    if (sysEventUid > 0)
-    {
-        ksceKernelUnregisterSysEventHandler(sysEventUid);
-        sysEventUid = -1;
-    }
 
     // Set the exit flag to stop the callback thread
     if (eventFlagUid > 0)
