@@ -5,6 +5,8 @@
 #include <psp2/touch.h>
 #include <psp2kern/bt.h>
 #include <psp2kern/ctrl.h>
+#include <psp2kern/io/fcntl.h>
+#include <psp2kern/kernel/sysclib.h>
 #include <psp2kern/kernel/modulemgr.h>
 #include <psp2kern/kernel/suspend.h>
 #include <psp2kern/kernel/threadmgr.h>
@@ -242,6 +244,19 @@ DECL_FUNC_HOOK(sceMotionGetState, SceMotionState *state)
     return ret;
 }
 
+// Diagnostics: append one line per bluetooth event to a log file
+static void logEvent(int id, uint32_t mac0, uint32_t mac1)
+{
+    char line[64];
+    int length = snprintf(line, sizeof(line), "t=%u event=0x%02X mac=%08X %08X\n",
+        (unsigned int)ksceKernelGetSystemTimeWide(), id, (unsigned int)mac0, (unsigned int)mac1);
+
+    SceUID fd = ksceIoOpen("ux0:data/vitacontrol.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 6);
+    if (fd < 0) return;
+    ksceIoWrite(fd, line, length);
+    ksceIoClose(fd);
+}
+
 static int bluetoothCallback(int notifyId, int notifyCount, int notifyArg, void *common)
 {
     static uint8_t buffer[0x100];
@@ -252,6 +267,10 @@ static int bluetoothCallback(int notifyId, int notifyCount, int notifyArg, void 
     int ret;
     while ((ret = ksceBtReadEvent(&event, 1)) == SCE_BT_ERROR_CB_OVERFLOW);
     if (ret <= 0) return 0;
+
+    // Input reports (0x0A) arrive constantly, so leave them out
+    if (event.id != 0x0A)
+        logEvent(event.id, event.mac0, event.mac1);
 
     int cont = -1;
 
@@ -371,6 +390,8 @@ static int callbackThread(SceSize args, void *argp)
 
         if (outBits & FLAG_RESUME)
         {
+            logEvent(0xFF, 0, 0); // Marks a wake-up from standby
+
             // Start over after standby: drop old connections and register again
             ksceBtUnregisterCallback(callbackUid);
             dropControllers();
@@ -439,7 +460,7 @@ int moduleStart(SceSize args, void *argp)
 
     // Prepare the event flag and callback thread
     eventFlagUid = ksceKernelCreateEventFlag("vitacontrol_eventflag", 0, 0, nullptr);
-    threadUid = ksceKernelCreateThread("vitacontrol_thread", callbackThread, 0x3C, 0x1000, 0, 0x10000, 0);
+    threadUid = ksceKernelCreateThread("vitacontrol_thread", callbackThread, 0x3C, 0x4000, 0, 0x10000, 0);
     ksceKernelStartThread(threadUid, 0, nullptr);
 
     // Get notified when the system wakes up from standby
@@ -450,7 +471,6 @@ int moduleStart(SceSize args, void *argp)
 
 int moduleStop(SceSize args, void *argp)
 {
-
     // Set the exit flag to stop the callback thread
     if (eventFlagUid > 0)
         ksceKernelSetEventFlag(eventFlagUid, FLAG_EXIT);
